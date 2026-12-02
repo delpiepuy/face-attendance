@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/dist/face-api.js"></script>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, "Noto Sans Thai", sans-serif; margin: 0; padding: 12px; }
+  #bar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+  button, select, input { font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid #8886; }
+  button.on { background: #2563eb; color: #fff; border-color: #2563eb; }
+  #main { display: flex; gap: 14px; flex-wrap: wrap; }
+  #cam { position: relative; flex: 2 1 480px; max-width: 900px; }
+  #v, #c { width: 100%; display: block; border-radius: 10px; background: #000; }
+  #c { position: absolute; left: 0; top: 0; height: 100%; }
+  #side { flex: 1 1 260px; }
+  #log { list-style: none; padding: 0; margin: 0; }
+  #log li { padding: 8px 10px; margin-bottom: 6px; border-radius: 8px; background: #8881; }
+  .late { color: #d97706; font-weight: 600; }
+  #reg > * { display: block; width: 100%; box-sizing: border-box; margin-bottom: 8px; }
+  #reg label { display: flex; gap: 6px; align-items: flex-start; }
+  #reg label input { width: auto; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="tK" class="on">ลงเวลา</button>
+  <button id="tR">ลงทะเบียนใบหน้า</button>
+  <button id="tS">ตั้งค่า API</button>
+  <span id="st">กำลังโหลดโมเดล…</span>
+</div>
+<div id="main">
+  <div id="cam"><video id="v" autoplay muted playsinline></video><canvas id="c"></canvas></div>
+  <div id="side">
+    <div id="kiosk"><h3>บันทึกล่าสุด</h3><ul id="log"></ul></div>
+    <div id="reg" hidden>
+      <h3>ลงทะเบียนใบหน้า</h3>
+      <select id="emp"></select>
+      <input id="pin" type="password" placeholder="PIN ผู้ดูแล">
+      <label><input type="checkbox" id="consent"> พนักงานยินยอมให้เก็บข้อมูลใบหน้าตาม PDPA</label>
+      <button id="snap">ถ่ายตัวอย่าง (0/5)</button>
+      <button id="save">บันทึก</button>
+      <small>ให้อยู่หน้ากล้องคนเดียว ขยับหน้าเล็กน้อยระหว่างถ่าย 3-5 ภาพ</small>
+    </div>
+  </div>
+</div>
+<script>
+const MODEL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.12/model';
+const $ = id => document.getElementById(id);
+const API = { url: localStorage.getItem('api_url') || '', key: localStorage.getItem('api_key') || '' };
+function setupApi() {
+  const u = prompt('วาง URL ของ Apps Script (ลงท้ายด้วย /exec)', API.url);
+  const k = u && prompt('ใส่ API key', API.key);
+  if (u && k) { localStorage.setItem('api_url', u.trim()); localStorage.setItem('api_key', k.trim()); location.reload(); }
+}
+async function run(fn, ...args) {
+  // ไม่ตั้ง header เอง เพื่อเลี่ยง CORS preflight ที่ Apps Script ไม่รองรับ
+  const r = await fetch(API.url, { method: 'POST', body: JSON.stringify({ fn, args, key: API.key }) });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error);
+  return j.data;
+}
+let cfg, emps = [], matcher = null, tracks = [], nextId = 1, lastSent = {}, queue = [],
+    mode = 'K', lastDets = [], samples = [];
+
+async function init() {
+  try {
+    if (!API.url || !API.key) { setupApi(); return; }
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODEL),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODEL),
+      faceapi.nets.faceRecognitionNet.loadFromUri(MODEL)]);
+    const s = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } } });
+    $('v').srcObject = s; await $('v').play();
+    await loadData();
+    setInterval(flush, 1000);
+    loop();
+  } catch (e) { $('st').textContent = 'ผิดพลาด: ' + (e.message || e); }
+}
+
+async function loadData() {
+  cfg = await run('getKioskData'); emps = cfg.employees;
+  const labeled = emps.filter(e => e.descriptors.length)
+    .map(e => new faceapi.LabeledFaceDescriptors(e.id, e.descriptors.map(a => new Float32Array(a))));
+  matcher = labeled.length ? new faceapi.FaceMatcher(labeled, cfg.threshold) : null;
+  $('emp').innerHTML = emps.map(e => `<option value="${e.id}">${e.id} ${e.name}${e.descriptors.length ? '' : ' (ยังไม่ลงทะเบียน)'}</option>`).join('');
+  $('st').textContent = `พร้อมใช้งาน • ลงทะเบียนแล้ว ${labeled.length}/${emps.length} คน`;
+}
+const nameOf = id => (emps.find(e => e.id === id) || {}).name || id;
+
+async function loop() {
+  const v = $('v'), c = $('c'), W = v.videoWidth, H = v.videoHeight;
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.5 });
+  g.lineWidth = 3; g.font = '600 22px sans-serif';
+  while (true) {
+    const dets = await faceapi.detectAllFaces(v, opts).withFaceLandmarks().withFaceDescriptors();
+    lastDets = dets;
+    const now = Date.now(), used = new Set();
+    g.clearRect(0, 0, W, H);
+    for (const d of dets) {
+      const b = d.detection.box;
+      if (b.width < cfg.minFace) continue;
+      const cx = b.x + b.width / 2, cy = b.y + b.height / 2;
+      let t = null, best = b.width * 0.8;
+      for (const k of tracks) {
+        if (used.has(k)) continue;
+        const dist = Math.hypot(k.cx - cx, k.cy - cy);
+        if (dist < best) { best = dist; t = k; }
+      }
+      if (!t) { t = { votes: [], label: null, dist: 1 }; tracks.push(t); }
+      used.add(t); t.cx = cx; t.cy = cy; t.seen = now;
+
+      if (matcher) {
+        const m = matcher.findBestMatch(d.descriptor);
+        t.votes.push(m.label === 'unknown' ? null : { id: m.label, dist: m.distance });
+        if (t.votes.length > 5) t.votes.shift();
+        const cnt = {};
+        t.votes.forEach(x => { if (x) (cnt[x.id] = cnt[x.id] || []).push(x.dist); });
+        const top = Object.keys(cnt).sort((a, b) => cnt[b].length - cnt[a].length)[0];
+        if (top && cnt[top].length >= 3) {
+          t.label = top; t.dist = cnt[top].reduce((a, b) => a + b) / cnt[top].length;
+        } else t.label = null;
+        if (t.label && mode === 'K' && now - (lastSent[t.label] || 0) > cfg.cooldownMin * 60000) {
+          lastSent[t.label] = now;
+          queue.push({ id: t.label, distance: t.dist });
+        }
+      }
+      const ok = !!t.label;
+      g.strokeStyle = g.fillStyle = ok ? '#22c55e' : (t.votes.length >= 5 ? '#ef4444' : '#f59e0b');
+      g.strokeRect(b.x, b.y, b.width, b.height);
+      g.fillText(ok ? nameOf(t.label) : (t.votes.length >= 5 ? 'ไม่รู้จัก' : 'กำลังตรวจ…'), b.x, Math.max(22, b.y - 8));
+    }
+    tracks = tracks.filter(k => now - k.seen < 1500);
+    await new Promise(r => setTimeout(r, 30));
+  }
+}
+
+async function flush() {
+  if (!queue.length) return;
+  const items = queue.splice(0);
+  try {
+    (await run('logAttendance', items)).forEach(r => {
+      if (r.status === 'rejected' || r.status === 'cooldown') return;
+      const li = document.createElement('li');
+      li.innerHTML = `${r.time} • <b>${r.name}</b> — ${r.type === 'IN' ? 'เข้างาน' : 'ออกงาน'}` +
+        (r.status === 'LATE' ? ' <span class="late">(สาย)</span>' : '');
+      $('log').prepend(li);
+      while ($('log').children.length > 30) $('log').lastChild.remove();
+    });
+  } catch (e) {
+    items.forEach(i => delete lastSent[i.id]); // ให้ลองส่งใหม่
+    $('st').textContent = 'บันทึกไม่สำเร็จ: ' + (e.message || e);
+  }
+}
+
+// ---- แท็บ ----
+function setMode(m) {
+  mode = m;
+  $('tK').classList.toggle('on', m === 'K'); $('tR').classList.toggle('on', m === 'R');
+  $('kiosk').hidden = m !== 'K'; $('reg').hidden = m !== 'R';
+}
+$('tK').onclick = () => setMode('K');
+$('tR').onclick = () => setMode('R');
+$('tS').onclick = setupApi;
+
+// ---- ลงทะเบียน ----
+$('snap').onclick = () => {
+  if (lastDets.length !== 1) return alert('ต้องมีใบหน้าเพียงหนึ่งใบหน้าในภาพ');
+  if (lastDets[0].detection.box.width < 120) return alert('ใบหน้าเล็กเกินไป เข้าใกล้กล้องอีกนิด');
+  if (samples.length >= 5) return alert('ครบ 5 ภาพแล้ว กดบันทึกได้เลย');
+  samples.push(Array.from(lastDets[0].descriptor, x => +x.toFixed(4)));
+  $('snap').textContent = `ถ่ายตัวอย่าง (${samples.length}/5)`;
+};
+$('save').onclick = async () => {
+  if (!$('consent').checked) return alert('ต้องติ๊กยืนยันความยินยอมก่อน');
+  if (samples.length < 3) return alert('ถ่ายอย่างน้อย 3 ภาพ');
+  try {
+    alert(await run('registerFace', $('pin').value, $('emp').value, samples));
+    samples = []; $('snap').textContent = 'ถ่ายตัวอย่าง (0/5)'; $('consent').checked = false;
+    await loadData();
+  } catch (e) { alert(e.message || e); }
+};
+init();
+</script>
+</body>
+</html>
